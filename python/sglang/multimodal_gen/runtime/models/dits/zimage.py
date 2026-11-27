@@ -302,8 +302,8 @@ class ZImageAttention(nn.Module):
         self.num_heads = num_heads
         self.num_kv_heads = num_kv_heads
         self.qk_norm = qk_norm
-        self.enable_zimage_qk_fusion = (
-            quant_config is None and norm_cls is ZImageRMSNorm
+        self.enable_zimage_qk_fusion = norm_cls is ZImageRMSNorm and not isinstance(
+            quant_config, NunchakuConfig
         )
 
         tp_size = get_tp_world_size()
@@ -524,7 +524,7 @@ class ZImageTransformerBlock(nn.Module):
         self.layer_id = layer_id
         self.modulation = modulation
         self.enable_zimage_native_norm_fusion = (
-            quant_config is None and norm_cls is ZImageRMSNorm
+            norm_cls is ZImageRMSNorm and not isinstance(quant_config, NunchakuConfig)
         )
 
         self.attention = ZImageAttention(

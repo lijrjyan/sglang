@@ -21,6 +21,9 @@ from sglang.multimodal_gen.runtime.distributed.sp_shard_utils import (
     shard_seq,
     tail_attn_meta,
 )
+from sglang.multimodal_gen.runtime.layers.quantization.configs.nunchaku_config import (
+    NunchakuConfig,
+)
 from sglang.multimodal_gen.runtime.models.dits.zimage import (
     ZImageTransformer2DModel,
     ZImageTransformerBlock,
@@ -111,7 +114,7 @@ def _ming_norm_scale(x, scale, norm, enable_fused, residual=None):
 class MingImageTransformerBlock(ZImageTransformerBlock):
     def __init__(self, *args, quant_config=None, **kwargs):
         super().__init__(*args, quant_config=quant_config, **kwargs)
-        self.enable_ming_norm_fusion = quant_config is None
+        self.enable_ming_norm_fusion = not isinstance(quant_config, NunchakuConfig)
 
     def _norm_scale(self, x, scale, norm):
         return _ming_norm_scale(x, scale, norm, self.enable_ming_norm_fusion)

@@ -121,6 +121,10 @@ def _prefer_torch_rowwise_fp8(
     ):
         return False
 
+    # Hidden-3840 projections (Z-Image, Ming-Image, Gemma-3-12B) win from M=4096.
+    if m >= 4096 and k == 3840 and n >= 6144:
+        return True
+
     # SM90 benchmarks show repeatable NVJet wins only for large prefill M with
     # either a wide output or a broad down projection. Keep decode, narrow TP8
     # projections, and shapes outside that measured envelope on the AOT kernel.

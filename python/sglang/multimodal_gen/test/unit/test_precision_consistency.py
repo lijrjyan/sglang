@@ -119,6 +119,24 @@ class TestDiffusionPrecisionConsistency(unittest.TestCase):
                 self._server_args(vae_decode_precision_high="fp8"), quality="high"
             )
 
+    def test_wan_ti2v_decode_precision_by_quality(self):
+        from sglang.multimodal_gen.configs.pipeline_configs.wan import (
+            FastWan2_2_TI2V_5B_Config,
+            Wan2_2_TI2V_5B_Config,
+        )
+
+        for config in (Wan2_2_TI2V_5B_Config, FastWan2_2_TI2V_5B_Config):
+            args = SimpleNamespace(component_precisions={}, pipeline_config=config())
+            for quality, dtype in (
+                ("exact", torch.float32),
+                ("lossless", torch.float32),
+                ("high", torch.bfloat16),
+            ):
+                with self.subTest(config=config.__name__, quality=quality):
+                    self.assertEqual(
+                        resolve_decode_precision(args, quality=quality), dtype
+                    )
+
     def test_exact_vae_precision_overrides_load_and_decode_defaults(self):
         server_args = self._server_args(vae_decode_precision="bf16")
         server_args.component_precisions["vae"] = "fp16"

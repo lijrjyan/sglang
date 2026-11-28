@@ -490,10 +490,19 @@ def maybe_load_fsdp_model(
         # move to device to perform postprocessing
         _move_to_device_preserving_meta(model, weight_postprocess_device)
 
+    layerwise_postprocess_device = (
+        None if use_fsdp else weight_load_plan.layerwise_postprocess_device
+    )
+    resident_layerwise_postprocess = bool(
+        layerwise_postprocess_device is not None and not component_starts_on_cpu
+    )
     process_model_weights_after_loading(
         model,
-        None if use_fsdp else weight_load_plan.layerwise_postprocess_device,
+        layerwise_postprocess_device,
+        keep_on_process_device=resident_layerwise_postprocess,
     )
+    if resident_layerwise_postprocess:
+        _move_to_device_preserving_meta(model, device)
     model.post_load_weights()
 
     finalize_loaded_model(model)

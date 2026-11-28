@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Online quantization must not materialize a CPU-offloaded DiT on CUDA."""
+"""Online quantization must not materialize the unquantized DiT on CUDA."""
 
 import unittest
 from unittest.mock import patch
@@ -84,46 +84,58 @@ class TestOnlineFp8LayerwiseLoad(unittest.TestCase):
                     for name, value in reference.state_dict().items()
                 }
                 del reference
-                visited = []
+                for starts_on_cpu in (True, False):
+                    with self.subTest(starts_on_cpu=starts_on_cpu):
+                        model = self._load_layerwise(load, device, starts_on_cpu)
+                        final_device = "cpu" if starts_on_cpu else device.type
+                        for tensor in (*model.parameters(), *model.buffers()):
+                            self.assertEqual(tensor.device.type, final_device)
+                        for name, value in model.state_dict().items():
+                            torch.testing.assert_close(
+                                value.detach()
+                                .cpu()
+                                .contiguous()
+                                .reshape(-1)
+                                .view(torch.uint8),
+                                expected[name],
+                                rtol=0,
+                                atol=0,
+                            )
 
-                def bounded_postprocess(model, process_device):
-                    self.assertEqual(process_device, device)
-                    for layer in model.layers:
-                        original = layer.quant_method.process_weights_after_loading
+    def _load_layerwise(self, load, device, starts_on_cpu):
+        visited = []
 
-                        def check(current, original=original):
-                            self.assertEqual(current.weight.device, device)
-                            for other in model.layers:
-                                if other is not current:
-                                    self.assertEqual(other.weight.device.type, "cpu")
-                            visited.append(current)
-                            original(current)
+        def bounded_postprocess(model, process_device, **kwargs):
+            self.assertEqual(process_device, device)
+            for layer in model.layers:
+                original = layer.quant_method.process_weights_after_loading
 
-                        layer.quant_method.process_weights_after_loading = check
-                    return process_model_weights_after_loading(model, process_device)
+                def check(current, original=original):
+                    self.assertEqual(current.weight.device, device)
+                    # no layer waiting for its turn may sit on the device
+                    for other in model.layers:
+                        if other is not current and other not in visited:
+                            self.assertEqual(other.weight.device.type, "cpu")
+                    visited.append(current)
+                    original(current)
 
-                plan = WeightLoadPlan.for_component(
-                    checkpoint_load_device=torch.device("cpu"),
-                    needs_device_weight_postprocess=True,
-                    component_starts_on_cpu=True,
-                    layerwise_postprocess_device=device,
-                )
-                with patch.object(
-                    fsdp_load,
-                    "process_model_weights_after_loading",
-                    bounded_postprocess,
-                ):
-                    model = load(plan, True)
-                self.assertEqual(len(visited), 2)
-                for tensor in (*model.parameters(), *model.buffers()):
-                    self.assertEqual(tensor.device.type, "cpu")
-                for name, value in model.state_dict().items():
-                    torch.testing.assert_close(
-                        value.detach().contiguous().reshape(-1).view(torch.uint8),
-                        expected[name],
-                        rtol=0,
-                        atol=0,
-                    )
+                layer.quant_method.process_weights_after_loading = check
+            return process_model_weights_after_loading(model, process_device, **kwargs)
+
+        plan = WeightLoadPlan.for_component(
+            checkpoint_load_device=torch.device("cpu"),
+            needs_device_weight_postprocess=True,
+            component_starts_on_cpu=starts_on_cpu,
+            layerwise_postprocess_device=device,
+        )
+        with patch.object(
+            fsdp_load,
+            "process_model_weights_after_loading",
+            bounded_postprocess,
+        ):
+            model = load(plan, starts_on_cpu)
+        self.assertEqual(len(visited), 2)
+        return model
 
 
 if __name__ == "__main__":

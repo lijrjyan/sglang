@@ -510,17 +510,18 @@ class TransformerLoader(OnlineQuantizationComponentLoader):
         local_torch_device = get_local_torch_device()
         layerwise_postprocess_device = None
         if (
-            component_starts_on_cpu
-            and not use_fsdp
+            not use_fsdp
             and local_torch_device.type == "cuda"
             and runtime_quant_config is not None
             and runtime_quant_config.get_name() in ("fp8", "mxfp8")
             and not runtime_quant_config.is_checkpoint_fp8_serialized
         ):
+            # Quantize one layer at a time from a CPU-loaded checkpoint, so the
+            # unquantized DiT is never on the device in full, resident or not.
             layerwise_postprocess_device = local_torch_device
         checkpoint_load_device = (
             torch.device("cpu")
-            if cpu_offload_flag
+            if cpu_offload_flag or layerwise_postprocess_device is not None
             else _resolve_checkpoint_load_device(
                 local_torch_device,
                 component_starts_on_cpu=component_starts_on_cpu,
@@ -532,7 +533,6 @@ class TransformerLoader(OnlineQuantizationComponentLoader):
                     )
                     or quant_spec.is_convrot_int8
                     or quant_spec.is_serialized_kitchen_w4a8
-                    or layerwise_postprocess_device is not None
                 ),
             )
         )

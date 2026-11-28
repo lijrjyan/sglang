@@ -2,8 +2,10 @@
 
 #include <sgl_kernel/tensor.h>
 
+#include <sgl_kernel/runtime.cuh>
 #include <sgl_kernel/type.cuh>
 #include <sgl_kernel/utils.cuh>
+#include <sgl_kernel/vec.cuh>
 
 #include <cstdint>
 #include <limits>
@@ -68,6 +70,61 @@ __global__ void reduce(
   }
 }
 
+// Same per-element arithmetic as `reduce`, with each thread owning kVec adjacent
+// columns of one token and a block covering kThreads / lanes tokens.
+template <
+    typename scalar_t,
+    typename weight_t,
+    typename index_t,
+    int64_t kTopK,
+    int kThreads,
+    int kVec,
+    bool kCastWeightsToInputDType>
+__global__ void reduce_vectorized(
+    const scalar_t* inputs,
+    scalar_t* output,
+    const index_t* permutation,
+    const weight_t* weights,
+    int64_t tokens,
+    int64_t vectors,
+    int lanes,
+    int64_t rows,
+    int64_t input_stride,
+    int64_t output_stride,
+    int64_t weight_stride0,
+    int64_t weight_stride1) {
+  using vec_t = device::AlignedVector<scalar_t, kVec>;
+  const int64_t token = static_cast<int64_t>(blockIdx.x) * (kThreads / lanes) + threadIdx.x / lanes;
+  const int64_t vector = static_cast<int64_t>(blockIdx.y) * lanes + threadIdx.x % lanes;
+  if (token >= tokens || vector >= vectors) return;
+  float totals[kVec];
+#pragma unroll
+  for (int item = 0; item < kVec; ++item)
+    totals[item] = 0.0f;
+  for (int64_t slot = 0; slot < kTopK; ++slot) {
+    const int64_t row = permutation[token * kTopK + slot];
+    float factor = 0.0f;
+    vec_t values;
+    values.fill(device::cast<scalar_t>(0.0f));
+    if (row >= 0 && row < rows) {
+      factor = device::cast<float>(weights[token * weight_stride0 + slot * weight_stride1]);
+      if constexpr (kCastWeightsToInputDType && !std::is_same_v<scalar_t, weight_t>) {
+        factor = device::cast<float>(device::cast<scalar_t>(factor));
+      }
+      values.load(inputs + row * input_stride, vector);
+    }
+#pragma unroll
+    for (int item = 0; item < kVec; ++item) {
+      totals[item] = accumulate(device::cast<float>(values[item]), factor, totals[item]);
+    }
+  }
+  vec_t result;
+#pragma unroll
+  for (int item = 0; item < kVec; ++item)
+    result[item] = device::cast<scalar_t>(totals[item]);
+  result.store(output + token * output_stride, vector);
+}
+
 }  // namespace shuffle_weighted_sum
 
 /// \brief Reduce mapped rows in slot order without reading inactive payloads/scores.
@@ -125,6 +182,38 @@ void shuffle_weighted_sum_cuda(
   const int64_t tiles = div_ceil(width.unwrap(), kTile);
   // These are the same x/y grid limits as the Triton fallback.
   CHECK_HOST(tokens.unwrap() <= std::numeric_limits<int32_t>::max() && tiles <= 65535);
+  constexpr int kVec = 16 / sizeof(scalar_t);
+  const auto aligned = [](const void* pointer) { return reinterpret_cast<uintptr_t>(pointer) % 16 == 0; };
+  const int64_t vectors = width.unwrap() / kVec;
+  int lanes = 1;
+  while (lanes < kThreads && lanes < vectors)
+    lanes *= 2;
+  const int64_t token_blocks = div_ceil(tokens.unwrap(), kThreads / lanes);
+  const int64_t vector_blocks = div_ceil(vectors, lanes);
+  constexpr auto vectorized = shuffle_weighted_sum::
+      reduce_vectorized<scalar_t, weight_t, index_t, kTopK, kThreads, kVec, kCastWeightsToInputDType>;
+  static const auto blocks_per_sm = runtime::get_blocks_per_sm(vectorized, kThreads);
+  // Below one full wave the scalar kernel keeps four times as many threads, and so loads, in flight.
+  if (width.unwrap() % kVec == 0 && input_stride.unwrap() % kVec == 0 && output_stride.unwrap() % kVec == 0 &&
+      aligned(inputs.data_ptr()) && aligned(output.data_ptr()) &&
+      token_blocks * vector_blocks >= runtime::get_sm_count(device.unwrap().device_id) * blocks_per_sm) {
+    LaunchKernel(
+        dim3(static_cast<uint32_t>(token_blocks), static_cast<uint32_t>(vector_blocks)), kThreads, device.unwrap())(
+        vectorized,
+        static_cast<const scalar_t*>(inputs.data_ptr()),
+        static_cast<scalar_t*>(output.data_ptr()),
+        static_cast<const index_t*>(permutation.data_ptr()),
+        static_cast<const weight_t*>(weights.data_ptr()),
+        tokens.unwrap(),
+        vectors,
+        lanes,
+        rows.unwrap(),
+        input_stride.unwrap(),
+        output_stride.unwrap(),
+        weight_stride0.unwrap(),
+        weight_stride1.unwrap());
+    return;
+  }
   LaunchKernel(dim3(static_cast<uint32_t>(tokens.unwrap()), static_cast<uint32_t>(tiles)), kThreads, device.unwrap())(
       shuffle_weighted_sum::reduce<scalar_t, weight_t, index_t, kTopK, kThreads, kCastWeightsToInputDType>,
       static_cast<const scalar_t*>(inputs.data_ptr()),

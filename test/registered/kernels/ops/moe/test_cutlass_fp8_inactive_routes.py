@@ -503,6 +503,75 @@ class TestCutlassFp8InactiveRoutes(CustomTestCase):
                             )
                         self.assertEqual(int(torch.count_nonzero(output[2])), 0)
 
+    def test_cuda_reduction_wide_rows_match_triton(self):
+        """Aligned rows on a grid that fills the GPU take 16-byte loads; bits stay the same."""
+        tokens, topk, rows = 16384, 4, 40000
+        for dtype in (torch.float16, torch.bfloat16):
+            for weight_dtype, cast in ((torch.float32, False), (torch.bfloat16, True)):
+                for index_dtype in (torch.int32, torch.int64):
+                    # Offset 4 misaligns the rows, which keeps the scalar kernel.
+                    for width, offset in ((256, 0), (512, 8), (256, 4)):
+                        with self.subTest(
+                            dtype=dtype,
+                            weights=weight_dtype,
+                            mapping=index_dtype,
+                            width=width,
+                            offset=offset,
+                        ):
+                            generator = torch.Generator(device="cuda").manual_seed(
+                                width + offset
+                            )
+                            storage = torch.randn(
+                                (rows + 1, width + 8),
+                                device="cuda",
+                                generator=generator,
+                            ).to(dtype)
+                            inputs = storage[1:, offset : offset + width]
+                            mapping = torch.randint(
+                                0,
+                                rows,
+                                (tokens, topk),
+                                device="cuda",
+                                generator=generator,
+                            )
+                            draw = torch.rand(
+                                (tokens, topk), device="cuda", generator=generator
+                            )
+                            mapping[draw < 0.05] = -1
+                            mapping[draw > 0.95] = rows
+                            mapping = mapping.to(index_dtype)
+                            weights = torch.rand(
+                                (tokens, topk), device="cuda", generator=generator
+                            ).to(weight_dtype)
+                            weights[(mapping < 0) | (mapping >= rows)] = float("nan")
+                            output = torch.full(
+                                (tokens, width),
+                                float("nan"),
+                                device="cuda",
+                                dtype=dtype,
+                            )
+                            reference = torch.empty_like(output)
+                            _shuffle_weighted_sum_triton(
+                                inputs,
+                                reference,
+                                mapping,
+                                weights,
+                                cast_weights_to_input_dtype=cast,
+                            )
+                            shuffle_weighted_sum(
+                                inputs,
+                                output,
+                                mapping,
+                                weights,
+                                cast_weights_to_input_dtype=cast,
+                            )
+                            torch.testing.assert_close(
+                                output.view(torch.int16),
+                                reference.view(torch.int16),
+                                rtol=0,
+                                atol=0,
+                            )
+
     def test_cuda_reduction_preserves_fma_denormals_and_slot_order(self):
         """FMA residuals and BF16 subnormal operands must survive the CUDA port."""
         for dtype, value in ((torch.float16, 1025.0), (torch.bfloat16, 129.0)):

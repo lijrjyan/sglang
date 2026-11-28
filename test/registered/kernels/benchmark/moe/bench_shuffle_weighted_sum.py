@@ -14,7 +14,10 @@ register_cuda_ci(
 )
 
 
-@marker.parametrize("tokens,width,topk", [(32, 256, 2), (512, 256, 2), (64, 4096, 8)])
+@marker.parametrize(
+    "tokens,width,topk",
+    [(32, 256, 2), (512, 256, 2), (64, 4096, 8), (16384, 256, 6), (4096, 7168, 8)],
+)
 @marker.benchmark("implementation", ["cuda", "triton"])
 def benchmark(tokens: int, width: int, topk: int, implementation: str):
     values = torch.randn((tokens * topk, width), device="cuda", dtype=torch.bfloat16)

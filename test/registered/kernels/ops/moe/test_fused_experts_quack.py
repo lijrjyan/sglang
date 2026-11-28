@@ -99,6 +99,40 @@ class TestFusedExpertsQuack(CustomTestCase):
                 generator = torch.Generator(device="cuda").manual_seed(num_rows)
                 self._check(_distinct_ids(num_rows, 768, generator), 768)
 
+    def test_concat_layout_matches_interleaved_bitwise(self):
+        # GEMM1 reads [gate; up] halves through a strided view, so the result must
+        # equal the interleaved copy bit for bit, also when inter is not a tile multiple.
+        from sglang.kernels.ops.moe.fused_experts_quack import fused_experts_quack
+
+        for inter, alpha, limit in (
+            (200, None, None),
+            (384, None, None),
+            (200, ALPHA, LIMIT),
+        ):
+            with self.subTest(inter=inter, alpha=alpha):
+                generator = torch.Generator(device="cuda").manual_seed(inter)
+                concat = torch.randn(
+                    64, 2 * inter, HIDDEN, device="cuda", generator=generator
+                )
+                concat = (concat * HIDDEN**-0.5).bfloat16()
+                interleaved = (
+                    concat.view(64, 2, inter, HIDDEN)
+                    .transpose(1, 2)
+                    .reshape(64, 2 * inter, HIDDEN)
+                    .contiguous()
+                )
+                w2 = torch.randn(64, HIDDEN, inter, device="cuda", generator=generator)
+                w2 = (w2 * inter**-0.5).bfloat16()
+                ids = _distinct_ids(1024, 64, generator)
+                x, weights = _inputs(ids, generator)
+                got = fused_experts_quack(
+                    x, concat, w2, ids, weights, alpha, limit, gate_up_interleaved=False
+                )
+                want = fused_experts_quack(
+                    x, interleaved, w2, ids, weights, alpha, limit
+                )
+                self.assertTrue(torch.equal(got, want))
+
     def test_cuda_graph_replay_matches_eager(self):
         from sglang.kernels.ops.moe.fused_experts_quack import fused_experts_quack
 

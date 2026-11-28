@@ -10,6 +10,7 @@ each token's top-k rows in slot order in FP32. Every step is deterministic.
 from __future__ import annotations
 
 import functools
+from typing import Optional
 
 import torch
 
@@ -45,9 +46,18 @@ def _gemm_configs():
 
 
 @functools.cache
-def _gated_epilogue(alpha: float, limit: float):
-    from quack.activation import swiglu_oai
+def _gated_epilogue(alpha: Optional[float], limit: Optional[float]):
+    from quack.activation import swiglu, swiglu_oai
     from quack.epilogue import gemm_epilogue, unpack
+
+    if alpha is None:
+
+        @gemm_epilogue(outputs=("postact",), mode="acc_pair")
+        def silu_epilogue(acc):
+            gate, up = unpack(acc)
+            return {"postact": swiglu(gate, up)}
+
+        return silu_epilogue
 
     @gemm_epilogue(outputs=("postact",), mode="acc_pair")
     def swiglu_oai_epilogue(acc):
@@ -63,8 +73,9 @@ def _fused_experts_quack_fake(
     w2: torch.Tensor,
     topk_ids: torch.Tensor,
     topk_weights: torch.Tensor,
-    gemm1_alpha: float,
-    gemm1_clamp_limit: float,
+    gemm1_alpha: Optional[float] = None,
+    gemm1_clamp_limit: Optional[float] = None,
+    gate_up_interleaved: bool = True,
 ) -> torch.Tensor:
     return torch.empty_like(hidden_states)
 
@@ -76,18 +87,22 @@ def fused_experts_quack(
     w2: torch.Tensor,
     topk_ids: torch.Tensor,
     topk_weights: torch.Tensor,
-    gemm1_alpha: float,
-    gemm1_clamp_limit: float,
+    gemm1_alpha: Optional[float] = None,
+    gemm1_clamp_limit: Optional[float] = None,
+    gate_up_interleaved: bool = True,
 ) -> torch.Tensor:
-    """``sum_j topk_weights[:, j] * expert_j(hidden_states)`` with a gpt-oss SwiGLU.
+    """``sum_j topk_weights[:, j] * expert_j(hidden_states)`` with a gated SiLU.
 
     ``hidden_states`` is ``[tokens, hidden]``, ``w13`` is ``[experts, 2 * inter,
-    hidden]`` with gate and up rows interleaved, ``w2`` is ``[experts, hidden,
-    inter]``, all BF16. ``topk_ids`` is int32 or int64 in ``[0, experts)`` and
-    ``topk_weights`` FP32, both ``[tokens, top_k]``. The activation is
-    ``g * sigmoid(gemm1_alpha * g) * (u + 1)`` after clamping ``g`` from above
-    and ``u`` on both sides at ``gemm1_clamp_limit``. Warm a shape outside CUDA
-    graph capture first: its first call compiles the GEMMs.
+    hidden]``, ``w2`` is ``[experts, hidden, inter]``, all BF16. ``w13`` holds
+    gate and up rows interleaved, or as ``[gate; up]`` halves when
+    ``gate_up_interleaved`` is False; GEMM1 reads the halves in place.
+    ``topk_ids`` is int32 or int64 in ``[0, experts)`` and ``topk_weights``
+    FP32, both ``[tokens, top_k]``. Without ``gemm1_alpha`` the activation is
+    ``silu(g) * u``; with it, the gpt-oss ``g * sigmoid(gemm1_alpha * g) *
+    (u + 1)`` after clamping ``g`` from above and ``u`` on both sides at
+    ``gemm1_clamp_limit``. Warm a shape outside CUDA graph capture first: its
+    first call compiles the GEMMs.
     """
     from quack.epilogue.library import identity_epi
 
@@ -117,6 +132,7 @@ def fused_experts_quack(
         tuned=False,
         cu_seqlens_m=cu_seqlens,
         A_idx=token_of_row,
+        concat_layout=None if gate_up_interleaved else ("B",),
     )["postact"]
     expert_out = identity_epi(
         activated,

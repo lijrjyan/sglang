@@ -52,6 +52,7 @@ from sglang.multimodal_gen.runtime.layers.linear import (
 from sglang.multimodal_gen.runtime.layers.quantization.configs.base_config import (
     QuantizationConfig,
 )
+from sglang.multimodal_gen.runtime.layers.quantization.fp8 import fp8_rowwise_input
 from sglang.multimodal_gen.runtime.layers.visual_embedding import timestep_embedding
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
     LayerwiseOffloadableModuleMixin,
@@ -908,6 +909,21 @@ class LTX2Attention(nn.Module):
     ) -> torch.Tensor:
         gate_input = x
         context_ = x if context is None else context
+        # online FP8 projections of the same rows read one quantization of them
+        x_readers = (
+            (self.to_q,)
+            if self.to_gate_logits is None
+            else (self.to_q, self.to_gate_logits)
+        )
+        if context is None and context_kv is None:
+            x = gate_input = context_ = fp8_rowwise_input(
+                x, (*x_readers, self.to_k, self.to_v)
+            )
+        else:
+            if self.to_gate_logits is not None:
+                x = gate_input = fp8_rowwise_input(x, x_readers)
+            if context_kv is None:
+                context_ = fp8_rowwise_input(context_, (self.to_k, self.to_v))
         if context_kv is None:
             v, _ = self.to_v(context_)
         else:
@@ -1055,6 +1071,7 @@ class LTX2Attention(nn.Module):
         self, context: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """The normed K and the V that ``forward`` projects from an unrotated ``context``."""
+        context = fp8_rowwise_input(context, (self.to_k, self.to_v))
         v, _ = self.to_v(context)
         k, _ = self.to_k(context)
         if self.qk_norm:

@@ -1,6 +1,7 @@
 """QuACK BF16 routed experts against an FP32 per-expert reference."""
 
 import unittest
+from unittest.mock import patch
 
 import torch
 
@@ -98,6 +99,19 @@ class TestFusedExpertsQuack(CustomTestCase):
             with self.subTest(num_rows=num_rows):
                 generator = torch.Generator(device="cuda").manual_seed(num_rows)
                 self._check(_distinct_ids(num_rows, 768, generator), 768)
+
+    def test_gemm1_drops_the_cta_pair_below_192_rows_per_expert(self):
+        from sglang.kernels.ops.moe import fused_experts_quack as module
+
+        for rows_per_expert, cluster_m in ((191, 1), (192, 2)):
+            with self.subTest(rows_per_expert=rows_per_expert):
+                generator = torch.Generator(device="cuda").manual_seed(rows_per_expert)
+                ids = _distinct_ids(rows_per_expert * 768 // TOPK, 768, generator)
+                with patch.object(
+                    module, "_gemm_configs", wraps=module._gemm_configs
+                ) as spy:
+                    self._check(ids, 768)
+                spy.assert_called_with(cluster_m)
 
     def test_concat_layout_matches_interleaved_bitwise(self):
         # GEMM1 reads [gate; up] halves through a strided view, so the result must

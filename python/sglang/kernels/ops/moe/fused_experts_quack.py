@@ -19,7 +19,7 @@ from sglang.srt.utils.custom_op import register_custom_op
 
 
 @functools.cache
-def _gemm_configs():
+def _gemm_configs(gemm1_cluster_m: int):
     from quack.gemm_config import GemmConfig
 
     # QuACK's autotuner picks these on H100 for 768 experts at 64 to 57611 tokens;
@@ -28,7 +28,7 @@ def _gemm_configs():
         tile_m=128,
         tile_n=256,
         pingpong=False,
-        cluster_m=2,
+        cluster_m=gemm1_cluster_m,
         cluster_n=1,
         is_dynamic_persistent=False,
         device_capacity=9,
@@ -122,7 +122,12 @@ def fused_experts_quack(
         0, order, torch.arange(num_routed, dtype=torch.int32, device=order.device)
     )
 
-    gemm1_config, gemm2_config = _gemm_configs()
+    # Below 192 routed rows per expert GEMM1 runs without a CTA pair. On H100 with
+    # MAGI-2's 768 experts that is 1.3x to 1.7x faster at 16 to 128 rows under both
+    # uniform and recorded routing, and 0.86x at 192 under uniform routing.
+    gemm1_config, gemm2_config = _gemm_configs(
+        1 if num_routed < 192 * num_experts else 2
+    )
     activated = _gated_epilogue(gemm1_alpha, gemm1_clamp_limit)(
         hidden_states,
         w13.mT,

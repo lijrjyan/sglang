@@ -10,7 +10,7 @@ import json
 import os
 import re
 from collections import Counter, defaultdict
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from itertools import chain
 from typing import Any, Dict, Type
 
@@ -575,6 +575,59 @@ def checkpoint_component_sizes(
         return sizes
     except Exception as exc:
         logger.debug("Could not size the checkpoint of %s: %s", model_path, exc)
+        return None
+
+
+def checkpoint_matrix_weight_count(
+    model_path: str,
+    component: str,
+    *,
+    subfolder: str | None,
+    revision: str | None,
+    ignored_layers: Sequence[str] = (),
+) -> int | None:
+    """Parameters in the 2-D ``weight`` tensors of one component of a locally
+    cached Diffusers checkpoint, from safetensors headers.
+
+    These are the linear weights online quantization rewrites; a tensor whose
+    name contains one of ``ignored_layers`` stays as stored and is left out.
+    None when the component cannot be read from local safetensors.
+    """
+    try:
+        model_path = os.path.expanduser(model_path)
+        if os.path.isdir(model_path):
+            root = model_path
+        else:
+            root = snapshot_download(
+                repo_id=model_path,
+                revision=revision,
+                allow_patterns=["*model_index.json"],
+                local_files_only=True,
+            )
+        folder = os.path.join(root, subfolder or "", component)
+        index_path = _select_safetensors_index_file(folder, _DEFAULT_SAFETENSORS_INDEX)
+        if index_path is None:
+            shards = filter_duplicate_precision_variant_safetensors(
+                sorted(glob.glob(os.path.join(folder, "*.safetensors")))
+            )
+        else:
+            shards = [
+                os.path.join(folder, name) for name in _index_shard_names(index_path)
+            ]
+        if not shards:
+            return None
+        return sum(
+            info.parameter_count
+            for shard in shards
+            for name, info in parse_local_safetensors_file_metadata(
+                shard
+            ).tensors.items()
+            if name.endswith(".weight")
+            and len(info.shape) == 2
+            and not any(pattern in name for pattern in ignored_layers)
+        )
+    except Exception as exc:
+        logger.debug("Could not read the weights of %s: %s", component, exc)
         return None
 
 

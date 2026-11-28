@@ -7,6 +7,8 @@ from __future__ import annotations
 import os
 from typing import TYPE_CHECKING
 
+import torch
+
 from sglang.multimodal_gen import envs
 from sglang.multimodal_gen.configs.pipeline_configs.model_deployment_config import (
     ModelDeploymentConfig,
@@ -19,6 +21,7 @@ from sglang.multimodal_gen.runtime.entrypoints.openai.realtime.registry import (
 from sglang.multimodal_gen.runtime.loader.utils import (
     BYTES_PER_GB,
     checkpoint_component_sizes,
+    checkpoint_matrix_weight_count,
     dit_parameter_count,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload_components import (
@@ -28,6 +31,9 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload_co
     LAYERWISE_OFFLOAD_TEXT_ENCODER_GROUP,
     LAYERWISE_OFFLOAD_VAE_GROUP,
     is_dit_component_name,
+    is_image_encoder_component_name,
+    is_text_encoder_component_name,
+    is_vae_component_name,
     normalize_layerwise_offload_components,
 )
 from sglang.multimodal_gen.runtime.platforms import current_platform
@@ -47,6 +53,8 @@ logger = init_logger(__name__)
 AUTO_DIT_MAX_DEVICE_FRACTION = 0.8
 # auto keeps every component resident once the least-free GPU holds all weights this many times
 AUTO_ALL_RESIDENT_WEIGHT_MULTIPLE = 2
+# what an online --quantization method stores a DiT linear weight as
+ONLINE_QUANTIZED_WEIGHT_DTYPES = {"fp8": torch.float8_e4m3fn}
 
 
 def _uses_svdquant(nunchaku_config) -> bool:
@@ -909,13 +917,28 @@ class ServerArgsAutoTuner:
             or current_platform.is_mps()
             or current_platform.device_shares_host_memory()
             or args.batching_max_size > 1
-            or args.quantization is not None
             or args.transformer_weights_path is not None
             or _uses_svdquant(args.nunchaku_config)
             or args.component_paths
             or args.component_weights_paths
-            or args.component_quantizations
             or resolve_model_overlay(args.model_path) is not None
+        ):
+            return False
+        quantized = args.quantization is not None or bool(args.component_quantizations)
+        # Online quantization of the DiT is sized from the same headers. Other
+        # methods, other components and ignored layers keep the per-model policy.
+        if quantized and (
+            any(
+                method not in ONLINE_QUANTIZED_WEIGHT_DTYPES
+                for method in (
+                    args.quantization,
+                    *args.component_quantizations.values(),
+                )
+                if method is not None
+            )
+            or not all(map(is_dit_component_name, args.component_quantizations))
+            or args.quantization_ignored_layers
+            or args.component_quantization_ignored_layers
         ):
             return False
         available_gb = self._get_min_available_device_memory_gb()
@@ -927,19 +950,89 @@ class ServerArgsAutoTuner:
         if sizes is None:
             return False
         unloaded = set(args.pipeline_config.unloaded_checkpoint_components(args))
+        deployment_config = self._deployment_config()
+        threshold_residents = set(deployment_config.keep_resident_components)
+        if args.pipeline_config.task_type.is_image_gen():
+            threshold_residents.add(LAYERWISE_OFFLOAD_DIT_GROUP)
         weight_bytes = 0
+        # bytes this tier holds on the GPU beyond the model's threshold placement
+        extra_bytes = 0
         for name, (num_params, stored_bytes) in sizes.items():
             if name in unloaded:
                 continue
             # loaded in the component's configured precision, else as stored
             dtype = resolve_component_precision(args, name)
             nbytes = num_params * dtype.itemsize if dtype is not None else stored_bytes
-            # tensor parallelism shards the DiT's linear layers across the ranks
-            weight_bytes += (
-                nbytes / (args.tp_size or 1) if is_dit_component_name(name) else nbytes
+            served_bytes = nbytes
+            is_dit = is_dit_component_name(name)
+            method = args.component_quantizations.get(name) or args.quantization
+            if is_dit and method is not None:
+                matrix_params = checkpoint_matrix_weight_count(
+                    args.model_path,
+                    name,
+                    subfolder=args.model_subfolder,
+                    revision=args.revision,
+                )
+                if matrix_params is None:
+                    return False
+                served_bytes -= matrix_params * (
+                    nbytes / num_params
+                    - ONLINE_QUANTIZED_WEIGHT_DTYPES[method].itemsize
+                )
+            if is_dit:
+                # tensor parallelism shards the DiT's linear layers across the ranks
+                nbytes /= args.tp_size or 1
+                served_bytes /= args.tp_size or 1
+            weight_bytes += served_bytes
+            group = next(
+                (
+                    group
+                    for group, matches in (
+                        (LAYERWISE_OFFLOAD_DIT_GROUP, is_dit_component_name),
+                        (
+                            LAYERWISE_OFFLOAD_TEXT_ENCODER_GROUP,
+                            is_text_encoder_component_name,
+                        ),
+                        (
+                            LAYERWISE_OFFLOAD_IMAGE_ENCODER_GROUP,
+                            is_image_encoder_component_name,
+                        ),
+                        (LAYERWISE_OFFLOAD_VAE_GROUP, is_vae_component_name),
+                    )
+                    if matches(name)
+                ),
+                None,
             )
+            if group in threshold_residents:
+                extra_bytes -= nbytes - served_bytes
+            elif group is not None:
+                extra_bytes += served_bytes
         weight_gb = weight_bytes / BYTES_PER_GB
         fits = available_gb >= AUTO_ALL_RESIDENT_WEIGHT_MULTIPLE * weight_gb
+        if not fits and quantized:
+            # The model's threshold is the free memory that serves requests with
+            # its keep_resident_components on the GPU at full precision. Holding
+            # the rest as well needs their bytes on top, less what quantization
+            # took off the resident DiT.
+            threshold_gb = self._resolve_keep_resident_min_available_gb(
+                deployment_config
+            )
+            required_gb = threshold_gb + extra_bytes / BYTES_PER_GB
+            if available_gb >= required_gb:
+                logger.info(
+                    "Auto memory policy for %s: %.1f GiB free on the least-free "
+                    "selected GPU covers the %.1f GiB the model's %.1f GiB "
+                    "resident threshold comes to with every component on the "
+                    "GPU and the DiT quantized (%.1f GiB of weights per GPU), so "
+                    "every component without an explicit placement stays "
+                    "resident.",
+                    args.pipeline_config.__class__.__name__,
+                    available_gb,
+                    required_gb,
+                    threshold_gb,
+                    weight_gb,
+                )
+                return True
         if fits:
             logger.info(
                 "Auto memory policy for %s: %.1f GiB free on the least-free "

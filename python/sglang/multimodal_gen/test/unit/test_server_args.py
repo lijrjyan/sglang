@@ -2633,6 +2633,99 @@ class TestOffloadDefaults(_CudaPlatformTestCase):
                     planned_text_encoder_mode(config=config.name), LAYERWISE_OFFLOAD
                 )
 
+    # 2-D weight parameters of the LTX-2.5 and Wan2.2-A14B DiTs, from their headers
+    LTX25_DIT_MATRIX_PARAMS = 18_977_652_736
+    WAN22_A14B_DIT_MATRIX_PARAMS = 14_283_243_520
+
+    def _ltx25_h100(self, *, available_memory_gb=79, matrix_params=None, **kwargs):
+        with patch(
+            "sglang.multimodal_gen.runtime.server_args.auto_tune.checkpoint_matrix_weight_count",
+            return_value=matrix_params or self.LTX25_DIT_MATRIX_PARAMS,
+        ) as matrix_count:
+            args = self._from_dict_with_pipeline_config(
+                LTX25PipelineConfig(),
+                memory_gb=80,
+                available_memory_gb=available_memory_gb,
+                checkpoint_sizes=self.LTX25_SIZES,
+                kwargs={
+                    "model_path": "Lightricks/LTX-2.5-Diffusers",
+                    "performance_mode": "auto",
+                    **kwargs,
+                },
+            )
+        return args, matrix_count
+
+    def test_auto_tier_sizes_an_online_fp8_dit_at_its_quantized_size(self):
+        # 70 GiB threshold + 23.7 GiB of text encoder and VAEs - 17.7 GiB the
+        # fp8 DiT gives back = 76.1 GiB
+        args, _ = self._ltx25_h100(quantization="fp8")
+        self.assertEqual(set(self._residency(args).values()), {RESIDENT})
+        self.assertIsNone(args.layerwise_offload_components)
+
+        args, _ = self._ltx25_h100(component_quantizations={"transformer": "fp8"})
+        self.assertEqual(args.residency_mode("text_encoder"), RESIDENT)
+
+        args, _ = self._ltx25_h100(quantization="fp8", available_memory_gb=76)
+        self.assertEqual(args.residency_mode("text_encoder"), LAYERWISE_OFFLOAD)
+
+    def test_auto_tier_keeps_the_policy_for_quantization_it_cannot_size(self):
+        bf16, matrix_count = self._ltx25_h100()
+        self.assertEqual(bf16.residency_mode("text_encoder"), LAYERWISE_OFFLOAD)
+        matrix_count.assert_not_called()
+        for kwargs in (
+            {"quantization": "convrot_int8"},
+            {"quantization": "fp8", "quantization_ignored_layers": ["proj_out"]},
+            {"component_quantizations": {"text_encoder": "fp8"}},
+        ):
+            with self.subTest(**kwargs):
+                args, matrix_count = self._ltx25_h100(**kwargs)
+                self.assertEqual(self._residency(args), self._residency(bf16))
+                matrix_count.assert_not_called()
+        with patch(
+            "sglang.multimodal_gen.runtime.server_args.auto_tune.checkpoint_matrix_weight_count",
+            return_value=None,
+        ):
+            unsized = self._from_dict_with_pipeline_config(
+                LTX25PipelineConfig(),
+                available_memory_gb=79,
+                checkpoint_sizes=self.LTX25_SIZES,
+                kwargs={
+                    "model_path": "Lightricks/LTX-2.5-Diffusers",
+                    "performance_mode": "auto",
+                    "quantization": "fp8",
+                },
+            )
+        self.assertEqual(self._residency(unsized), self._residency(bf16))
+
+    def test_auto_tier_holds_quantized_weights_twice_over(self):
+        # both fp8 experts, bf16 T5 and the VAE: 37.7 GiB, twice in 79 GiB
+        sizes = {
+            "transformer": (14_288_491_584, 57_153_966_336),
+            "transformer_2": (14_288_491_584, 57_153_966_336),
+            "text_encoder": (5_680_910_336, 11_361_820_672),
+            "vae": (126_892_531, 507_570_124),
+        }
+        for available_gb, expected in ((79, RESIDENT), (75, LAYERWISE_OFFLOAD)):
+            with (
+                self.subTest(available_gb=available_gb),
+                patch(
+                    "sglang.multimodal_gen.runtime.server_args.auto_tune.checkpoint_matrix_weight_count",
+                    return_value=self.WAN22_A14B_DIT_MATRIX_PARAMS,
+                ),
+            ):
+                args = self._from_dict_with_pipeline_config(
+                    Wan2_2_T2V_A14B_Config(),
+                    available_memory_gb=available_gb,
+                    checkpoint_sizes=sizes,
+                    kwargs={
+                        "model_path": "Wan-AI/Wan2.2-T2V-A14B-Diffusers",
+                        "performance_mode": "auto",
+                        "quantization": "fp8",
+                    },
+                )
+                self.assertEqual(args.residency_mode("transformer"), expected)
+                self.assertEqual(args.residency_mode("transformer_2"), expected)
+
     def test_auto_lingbot_keeps_dit_resident_on_h100(self):
         args = self._from_dict_with_pipeline_config(
             LingBotWorldCausalDMDConfig(),

@@ -122,11 +122,12 @@ def fused_experts_quack(
         0, order, torch.arange(num_routed, dtype=torch.int32, device=order.device)
     )
 
-    # Below 192 routed rows per expert GEMM1 runs without a CTA pair. On H100 with
-    # MAGI-2's 768 experts that is 1.3x to 1.7x faster at 16 to 128 rows under both
-    # uniform and recorded routing, and 0.86x at 192 under uniform routing.
+    # GEMM1 runs without a CTA pair at hidden 256 or below 192 routed rows per expert.
+    # On H100, MAGI-2 (hidden 256) is 1.01x to 1.5x faster unpaired at 16 to 1350 rows
+    # on its recorded routing; Qwen3 and Qwen3.5 (hidden 2048 and 4096) are 1.1x to
+    # 1.3x faster unpaired below 128 rows and 0.75x to 1.03x from 192 rows up.
     gemm1_config, gemm2_config = _gemm_configs(
-        1 if num_routed < 192 * num_experts else 2
+        1 if hidden <= 256 or num_routed < 192 * num_experts else 2
     )
     activated = _gated_epilogue(gemm1_alpha, gemm1_clamp_limit)(
         hidden_states,

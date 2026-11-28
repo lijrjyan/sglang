@@ -16,17 +16,17 @@ HIDDEN, INTER, TOPK, ALPHA, LIMIT = 256, 1280, 6, 1.702, 7.0
 REL_TOL = 2 * 2**-8
 
 
-def _weights(num_experts, generator):
+def _weights(num_experts, generator, hidden=HIDDEN):
     w13 = torch.randn(
-        num_experts, 2 * INTER, HIDDEN, device="cuda", generator=generator
+        num_experts, 2 * INTER, hidden, device="cuda", generator=generator
     )
-    w2 = torch.randn(num_experts, HIDDEN, INTER, device="cuda", generator=generator)
-    return (w13 * HIDDEN**-0.5).bfloat16(), (w2 * INTER**-0.5).bfloat16()
+    w2 = torch.randn(num_experts, hidden, INTER, device="cuda", generator=generator)
+    return (w13 * hidden**-0.5).bfloat16(), (w2 * INTER**-0.5).bfloat16()
 
 
-def _inputs(ids, generator):
+def _inputs(ids, generator, hidden=HIDDEN):
     # Scaled so a good share of the pre-activations crosses the +-7 clamp.
-    x = 4 * torch.randn(ids.shape[0], HIDDEN, device="cuda", generator=generator)
+    x = 4 * torch.randn(ids.shape[0], hidden, device="cuda", generator=generator)
     weights = torch.rand(ids.shape, device="cuda", generator=generator)
     return x.bfloat16(), weights
 
@@ -39,7 +39,7 @@ def _distinct_ids(num_rows, num_experts, generator, *, skew=0.0):
 
 
 def _reference(x, w13, w2, ids, weights):
-    out = torch.zeros(x.shape[0], HIDDEN, device="cuda")
+    out = torch.zeros(x.shape[0], x.shape[1], device="cuda")
     flat = ids.view(-1).long()
     for expert in flat.unique().tolist():
         slot = (flat == expert).nonzero()[:, 0]
@@ -57,12 +57,12 @@ def _reference(x, w13, w2, ids, weights):
     "QuACK varlen grouped GEMM path is SM90 only",
 )
 class TestFusedExpertsQuack(CustomTestCase):
-    def _check(self, ids, num_experts, *, seed=0):
+    def _check(self, ids, num_experts, *, seed=0, hidden=HIDDEN):
         from sglang.kernels.ops.moe.fused_experts_quack import fused_experts_quack
 
         generator = torch.Generator(device="cuda").manual_seed(seed)
-        w13, w2 = _weights(num_experts, generator)
-        x, weights = _inputs(ids, generator)
+        w13, w2 = _weights(num_experts, generator, hidden)
+        x, weights = _inputs(ids, generator, hidden)
         got = fused_experts_quack(x, w13, w2, ids, weights, ALPHA, LIMIT)
         want = _reference(x, w13, w2, ids, weights)
         rel = ((got.float() - want).norm() / want.norm()).item()
@@ -100,17 +100,26 @@ class TestFusedExpertsQuack(CustomTestCase):
                 generator = torch.Generator(device="cuda").manual_seed(num_rows)
                 self._check(_distinct_ids(num_rows, 768, generator), 768)
 
-    def test_gemm1_drops_the_cta_pair_below_192_rows_per_expert(self):
+    def test_gemm1_cta_pair_by_hidden_and_rows_per_expert(self):
+        # HIDDEN 256 (MAGI-2) never pairs; at hidden 2048 the pair starts at 192 rows.
         from sglang.kernels.ops.moe import fused_experts_quack as module
 
-        for rows_per_expert, cluster_m in ((191, 1), (192, 2)):
-            with self.subTest(rows_per_expert=rows_per_expert):
+        for hidden, rows_per_expert, cluster_m in (
+            (HIDDEN, 191, 1),
+            (HIDDEN, 192, 1),
+            (2048, 191, 1),
+            (2048, 192, 2),
+        ):
+            with self.subTest(hidden=hidden, rows_per_expert=rows_per_expert):
                 generator = torch.Generator(device="cuda").manual_seed(rows_per_expert)
-                ids = _distinct_ids(rows_per_expert * 768 // TOPK, 768, generator)
+                num_experts = 768 if hidden == HIDDEN else 64
+                ids = _distinct_ids(
+                    rows_per_expert * num_experts // TOPK, num_experts, generator
+                )
                 with patch.object(
                     module, "_gemm_configs", wraps=module._gemm_configs
                 ) as spy:
-                    self._check(ids, 768)
+                    self._check(ids, num_experts, hidden=hidden)
                 spy.assert_called_with(cluster_m)
 
     def test_concat_layout_matches_interleaved_bitwise(self):

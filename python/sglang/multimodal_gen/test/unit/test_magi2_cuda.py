@@ -327,5 +327,50 @@ class TestRouterFusedGate(unittest.TestCase):
             self.assertTrue(torch.equal(got, want))
 
 
+@unittest.skipUnless(
+    torch.cuda.is_available() and torch.cuda.get_device_capability() == (9, 0),
+    "the QuACK expert path is SM90 only",
+)
+class TestQuackExpertPath(unittest.TestCase):
+    def test_compiles_whole_and_calls_the_quack_experts(self):
+        from sglang.kernels.ops.moe.fused_experts_quack import fused_experts_quack
+        from sglang.multimodal_gen.runtime.models.dits.magi2_moe import (
+            SWIGLU7_ALPHA,
+            SWIGLU7_LIMIT,
+            Magi2MultiHeadMoE,
+        )
+
+        moe = Magi2MultiHeadMoE(
+            num_heads=_ROUTE_HEADS,
+            num_experts=_ROUTE_EXPERTS,
+            hidden_size=_ROUTE_HEADS * 256,
+            intermediate_size=1280,
+            top_k=_ROUTE_TOP_K,
+            route_scale=_ROUTE_SCALE,
+        ).cuda()
+        with torch.no_grad():
+            moe.router.gate.normal_(std=0.2)
+            moe.router.expert_bias.normal_(std=0.05)
+            moe.experts.w13_weight.normal_(std=256**-0.5)
+            moe.experts.w2.normal_(std=1280**-0.5)
+        moe.experts.to(torch.bfloat16)
+        moe.requires_grad_(False)
+        hidden = torch.randn(512, _ROUTE_HEADS * 256, device="cuda").bfloat16()
+
+        eager = moe(hidden)
+        ids, weights = moe.router(hidden.view(512, _ROUTE_HEADS, 256))
+        want = fused_experts_quack(
+            hidden.view(-1, 256),
+            moe.experts.w13_weight,
+            moe.experts.w2,
+            ids,
+            weights,
+            SWIGLU7_ALPHA,
+            SWIGLU7_LIMIT,
+        )
+        self.assertTrue(torch.equal(eager, want.view(512, -1)))
+        self.assertTrue(torch.equal(torch.compile(moe, fullgraph=True)(hidden), eager))
+
+
 if __name__ == "__main__":
     unittest.main()

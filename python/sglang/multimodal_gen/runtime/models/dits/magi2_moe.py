@@ -7,6 +7,7 @@ import torch.distributed as dist
 import torch.nn.functional as F
 from torch import nn
 
+from sglang.kernels.ops.moe.fused_experts_quack import fused_experts_quack
 from sglang.multimodal_gen.runtime.layers.utils import direct_register_custom_op
 
 # gate * sigmoid(alpha * gate) * (up + 1), gate clamped above and up both ways;
@@ -340,7 +341,23 @@ class Magi2MultiHeadMoE(nn.Module):
         owned = self._gather_owned_heads(hidden_states)
         topk_ids, topk_weights = self.router(owned)
         flat = owned.reshape(-1, self.head_dim)
-        out = self.experts(flat, topk_ids, topk_weights)
+        if (
+            flat.is_cuda
+            and flat.dtype == self.experts.w13_weight.dtype == torch.bfloat16
+            and torch.cuda.get_device_capability(flat.device) == (9, 0)
+        ):
+            # One call covers every local expert, so no head chunking applies.
+            out = fused_experts_quack(
+                flat,
+                self.experts.w13_weight,
+                self.experts.w2,
+                topk_ids,
+                topk_weights,
+                SWIGLU7_ALPHA,
+                SWIGLU7_LIMIT,
+            )
+        else:
+            out = self.experts(flat, topk_ids, topk_weights)
         out = out.view(owned.shape[0], self.local_num_heads, self.head_dim)
         return self._scatter_owned_heads(out, num_tokens=num_tokens)
 

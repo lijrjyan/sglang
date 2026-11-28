@@ -121,6 +121,10 @@ def _prefer_torch_rowwise_fp8(
     ):
         return False
 
+    # LTX-2 FFN up projection; at 2048 rows and below the AOT kernel is as fast.
+    if m >= 2176 and k == 4096 and n == 16384:
+        return True
+
     # SM90 benchmarks show repeatable NVJet wins only for large prefill M with
     # either a wide output or a broad down projection. Keep decode, narrow TP8
     # projections, and shapes outside that measured envelope on the AOT kernel.

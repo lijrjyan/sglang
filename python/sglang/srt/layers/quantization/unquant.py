@@ -1812,9 +1812,11 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
 
         # Prefill calls with enough rows per expert run on QuACK grouped GEMMs;
         # every other call, including decode and its CUDA graphs, stays on Triton.
+        # Deterministic mode keeps Triton only, since the kernel choice varies with M.
         if (
             backend.is_triton()
             and get_moe_runner_backend().is_auto()
+            and not get_exec().deterministic.enable_deterministic_inference
             and get_moe_a2a_backend().is_none()
             and get_platform().is_sm90
             and layer.w13_weight.dtype == torch.bfloat16

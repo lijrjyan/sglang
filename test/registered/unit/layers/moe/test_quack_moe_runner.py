@@ -14,7 +14,12 @@ from sglang.srt.layers.moe.topk import StandardTopKOutput
 from sglang.srt.layers.moe.utils import MoeA2ABackend, MoeRunnerBackend
 from sglang.srt.layers.quantization import unquant
 from sglang.srt.layers.quantization.unquant import UnquantizedFusedMoEMethod
-from sglang.srt.runtime_context import get_context, get_flags, get_parallel
+from sglang.srt.runtime_context import (
+    get_context,
+    get_exec,
+    get_flags,
+    get_parallel,
+)
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -69,12 +74,15 @@ class _MoeFlags(CustomTestCase):
     def setUp(self):
         moe = get_flags().moe
         saved = (moe.runner_backend, moe.a2a_backend)
-        moe.runner_backend, moe.a2a_backend = MoeRunnerBackend.AUTO, MoeA2ABackend.NONE
 
         def restore():
             moe.runner_backend, moe.a2a_backend = saved
 
         self.addCleanup(restore)
+        self.enterContext(
+            get_context().override_server_args(enable_deterministic_inference=False)
+        )
+        moe.runner_backend, moe.a2a_backend = MoeRunnerBackend.AUTO, MoeA2ABackend.NONE
 
 
 class TestQuackRunnerSelection(_MoeFlags):
@@ -102,6 +110,10 @@ class TestQuackRunnerSelection(_MoeFlags):
         for name, kwargs in cases.items():
             with self.subTest(name):
                 self.assertIsNone(_build(**kwargs).method._quack_runner)
+
+    def test_deterministic_inference_keeps_triton_only(self):
+        with get_exec().deterministic.override(enable_deterministic_inference=True):
+            self.assertIsNone(_build().method._quack_runner)
 
     def test_explicit_backend_or_a2a_keeps_triton_only(self):
         moe = get_flags().moe
@@ -154,10 +166,7 @@ def _reference(x, w13, w2, ids, weights, config):
 class TestQuackRunnerForward(_MoeFlags):
     def setUp(self):
         super().setUp()
-        # The Triton runner reads server args and allocates under the TP group.
-        self.enterContext(
-            get_context().override_server_args(enable_deterministic_inference=False)
-        )
+        # The Triton runner allocates under the TP group.
         self.enterContext(get_parallel().override(tp_group=None))
 
     def _layer(self, generator, *, interleaved=False, **overrides):

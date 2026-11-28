@@ -7,6 +7,8 @@ import torch.distributed as dist
 import torch.nn.functional as F
 from torch import nn
 
+from sglang.multimodal_gen.runtime.layers.utils import direct_register_custom_op
+
 # gate * sigmoid(alpha * gate) * (up + 1), gate clamped above and up both ways;
 # swiglu_no_interleaved_with_alpha_and_limit in the Triton runner.
 SWIGLU7_ALPHA = 1.702
@@ -19,6 +21,60 @@ ROUTE_NORM_EPS = 1e-12
 # moe_align_block_size runs 1024 threads and writes prefix[num_experts], so more
 # than this takes an illegal memory access. Experts run in head chunks that fit.
 MAX_KERNEL_EXPERTS = 1023
+
+
+def _route_sigmoid(
+    logits: torch.Tensor,
+    expert_bias: torch.Tensor,
+    top_k: int,
+    renormalize: bool,
+    route_scale: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """``Magi2MultiHeadRouter``'s sigmoid routing from ``[heads, tokens, experts]`` logits, one fused gate per head."""
+    from sglang.kernels.ops.moe.moe_fused_gate import moe_fused_gate
+
+    heads, _, experts = logits.shape
+    weights, ids = zip(
+        *(
+            moe_fused_gate(
+                logits[head],
+                expert_bias[head * experts : (head + 1) * experts],
+                topk=top_k,
+                renormalize=renormalize,
+                routed_scaling_factor=route_scale,
+                apply_routed_scaling_factor_on_output=True,
+                renormalize_epsilon=ROUTE_NORM_EPS,
+            )
+            for head in range(heads)
+        )
+    )
+    head_offset = torch.arange(heads, device=logits.device, dtype=torch.int32)
+    ids = torch.stack(ids, dim=1) + (head_offset * experts).view(1, heads, 1)
+    return ids.view(-1, top_k), torch.stack(weights, dim=1).view(-1, top_k)
+
+
+def _route_sigmoid_fake(
+    logits: torch.Tensor,
+    expert_bias: torch.Tensor,
+    top_k: int,
+    renormalize: bool,
+    route_scale: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    rows = logits.shape[0] * logits.shape[1]
+    return (
+        logits.new_empty((rows, top_k), dtype=torch.int32),
+        logits.new_empty((rows, top_k), dtype=torch.float32),
+    )
+
+
+# The fused gate launches a JIT CUDA kernel dynamo cannot trace; as an op the
+# compiled block calls it opaquely instead of breaking the graph.
+direct_register_custom_op(
+    op_name="magi2_route_sigmoid",
+    op_func=_route_sigmoid,
+    mutates_args=[],
+    fake_impl=_route_sigmoid_fake,
+)
 
 
 class Magi2MultiHeadRouter(nn.Module):
@@ -63,6 +119,15 @@ class Magi2MultiHeadRouter(nn.Module):
             per_head = tokens.float().transpose(0, 1)
             gate = self.gate.view(heads, experts, self.head_dim).transpose(1, 2)
             logits = torch.bmm(per_head, gate.float())
+
+        if logits.is_cuda and self.score_func == "sigmoid":
+            return torch.ops.sglang.magi2_route_sigmoid(
+                logits,
+                self.expert_bias,
+                self.top_k,
+                self.route_norm and self.top_k > 1,
+                self.route_scale,
+            )
 
         scores = (
             F.softmax(logits, dim=-1)

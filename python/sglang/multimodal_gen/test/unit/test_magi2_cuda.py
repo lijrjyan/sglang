@@ -2,8 +2,10 @@
 import unittest
 
 import torch
+import torch.nn.functional as F
 
 from sglang.multimodal_gen.configs.models.dits.magi2 import Magi2PreviewArchConfig
+from sglang.multimodal_gen.runtime.models.dits.magi2_moe import Magi2MultiHeadRouter
 from sglang.multimodal_gen.runtime.models.dits.magi2_refiner import (
     Magi2BlockGrid,
     Magi2BlockGridAttention,
@@ -228,6 +230,101 @@ class TestMhcMixOutputKernel(unittest.TestCase):
         )
         self.assertEqual(got.shape, streams.shape)
         torch.testing.assert_close(got.cpu().float(), cpu.float(), rtol=0, atol=0.07)
+
+
+# One ep4 rank of MAGI-2-preview: 3 heads of 256 experts, top-6, route_scale 4.9.
+_ROUTE_HEADS, _ROUTE_EXPERTS, _ROUTE_TOP_K, _ROUTE_SCALE = 3, 256, 6, 4.9
+
+
+def _route_reference(logits, expert_bias, *, renormalize):
+    """The torch spelling of ``Magi2MultiHeadRouter``, rows sorted by expert id."""
+    heads, _, experts = logits.shape
+    scores = logits.sigmoid()
+    biased = scores + expert_bias.view(heads, 1, experts)
+    ids = torch.topk(biased, k=_ROUTE_TOP_K, dim=-1, sorted=False)[1]
+    weights = scores.gather(-1, ids)
+    if renormalize:
+        weights = F.normalize(weights, p=1, dim=-1, eps=1e-12)
+    ids = ids + (torch.arange(heads, device=logits.device) * experts).view(-1, 1, 1)
+    ids = ids.transpose(0, 1).reshape(-1, _ROUTE_TOP_K)
+    weights = weights.transpose(0, 1).reshape(-1, _ROUTE_TOP_K) * _ROUTE_SCALE
+    return _sorted_by_id(ids, weights)
+
+
+def _sorted_by_id(ids, weights):
+    # Slot order is unspecified on both sides (sorted=False); the MoE sums over it.
+    ids, order = ids.long().sort(dim=-1)
+    return ids, weights.gather(-1, order)
+
+
+@unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
+class TestRouterFusedGate(unittest.TestCase):
+    def _logits(self, num_tokens=4096):
+        generator = torch.Generator(device="cuda").manual_seed(0)
+        logits = 2.0 * torch.randn(
+            _ROUTE_HEADS,
+            num_tokens,
+            _ROUTE_EXPERTS,
+            device="cuda",
+            generator=generator,
+        )
+        bias = 0.05 * torch.randn(
+            _ROUTE_HEADS * _ROUTE_EXPERTS, device="cuda", generator=generator
+        )
+        return logits, bias
+
+    def test_matches_the_torch_router(self):
+        logits, bias = self._logits()
+        for renormalize in (True, False):
+            with self.subTest(renormalize=renormalize):
+                got = torch.ops.sglang.magi2_route_sigmoid(
+                    logits, bias, _ROUTE_TOP_K, renormalize, _ROUTE_SCALE
+                )
+                got_ids, got_weights = _sorted_by_id(*got)
+                want_ids, want_weights = _route_reference(
+                    logits, bias, renormalize=renormalize
+                )
+                self.assertTrue(torch.equal(got_ids, want_ids))
+                torch.testing.assert_close(
+                    got_weights, want_weights, rtol=1e-6, atol=1e-6
+                )
+
+    def test_ties_keep_the_lowest_expert_ids(self):
+        # torch.topk leaves the pick among equal scores unspecified; the fused gate
+        # takes the lowest ids, so equal scores give each head experts 0..5.
+        logits = torch.zeros(_ROUTE_HEADS, 8, _ROUTE_EXPERTS, device="cuda")
+        bias = torch.zeros(_ROUTE_HEADS * _ROUTE_EXPERTS, device="cuda")
+        ids, weights = _sorted_by_id(
+            *torch.ops.sglang.magi2_route_sigmoid(
+                logits, bias, _ROUTE_TOP_K, True, _ROUTE_SCALE
+            )
+        )
+        offset = torch.arange(_ROUTE_HEADS, device="cuda") * _ROUTE_EXPERTS
+        want = (offset.view(-1, 1) + torch.arange(_ROUTE_TOP_K, device="cuda")).repeat(
+            8, 1
+        )
+        self.assertTrue(torch.equal(ids, want))
+        torch.testing.assert_close(
+            weights, torch.full_like(weights, _ROUTE_SCALE / _ROUTE_TOP_K)
+        )
+
+    def test_compiled_router_has_no_graph_break(self):
+        router = Magi2MultiHeadRouter(
+            num_heads=_ROUTE_HEADS,
+            num_experts=_ROUTE_EXPERTS,
+            head_dim=64,
+            top_k=_ROUTE_TOP_K,
+            route_scale=_ROUTE_SCALE,
+        ).cuda()
+        with torch.no_grad():
+            router.gate.normal_(std=0.2)
+            router.expert_bias.normal_(std=0.05)
+        router.requires_grad_(False)
+        tokens = torch.randn(256, _ROUTE_HEADS, 64, device="cuda")
+
+        compiled = torch.compile(router, fullgraph=True)
+        for got, want in zip(compiled(tokens), router(tokens)):
+            self.assertTrue(torch.equal(got, want))
 
 
 if __name__ == "__main__":

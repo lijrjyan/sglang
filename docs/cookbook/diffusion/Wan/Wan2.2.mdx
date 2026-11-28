@@ -289,6 +289,33 @@ curl -X POST http://localhost:3000/v1/set_lora -H "Content-Type: application/jso
 
 For `lightx2v/Wan2.2-Distill-Loras` with Wan2.2-I2V-A14B, use `wan2.2_i2v_A14b_high_noise_lora_rank64_lightx2v_4step_1022.safetensors` and `wan2.2_i2v_A14b_low_noise_lora_rank64_lightx2v_4step_1022.safetensors` the same way.
 
+### 4.3 LightX2V 4-step distillation
+
+`--model-variant lightx2v-4step` serves Wan2.2-T2V-A14B or Wan2.2-I2V-A14B with the settings LightX2V's 4-step distillation was trained for: flow shift 5.0, four steps (two on each expert) and guidance 1.0 on both experts, so classifier-free guidance is off. A request can still override the step count and guidance. The variant sets the sampling defaults only; the distilled weights are loaded in one of two ways.
+
+Distillation LoRAs on the base checkpoint, one per expert:
+
+```shell Command
+sglang serve --model-path Wan-AI/Wan2.2-T2V-A14B-Diffusers --model-variant lightx2v-4step --port 3000
+
+curl -X POST http://localhost:3000/v1/set_lora -H "Content-Type: application/json" -d '{
+  "lora_nickname": ["lightx2v_high", "lightx2v_low"],
+  "lora_path": [
+    "lightx2v/Wan2.2-Distill-Loras/wan2.2_t2v_A14b_high_noise_lora_rank64_lightx2v_4step_1217.safetensors",
+    "lightx2v/Wan2.2-Distill-Loras/wan2.2_t2v_A14b_low_noise_lora_rank64_lightx2v_4step_1217.safetensors"
+  ],
+  "target": ["transformer", "transformer_2"]
+}'
+```
+
+Merged checkpoints from [lightx2v/Wan2.2-Distill-Models](https://huggingface.co/lightx2v/Wan2.2-Distill-Models), one file per expert:
+
+```shell Command
+sglang serve --model-path Wan-AI/Wan2.2-T2V-A14B-Diffusers --model-variant lightx2v-4step \
+  --component-weights-paths.transformer <high-noise file> \
+  --component-weights-paths.transformer_2 <low-noise file>
+```
+
 ## 5. Benchmark
 
 Test Environment:

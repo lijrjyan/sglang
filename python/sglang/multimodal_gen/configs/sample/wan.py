@@ -323,6 +323,26 @@ class Wan2_2_TI2V_5B_SamplingParam(Wan2_2_Base_SamplingParams):
             )
 
 
+def apply_wan22_lightx2v_4step_defaults(sampling_params, server_args) -> None:
+    """Defaults of the LightX2V 4-step variant for fields the request left unset:
+    four steps and guidance 1.0 on both experts, which turns CFG off."""
+    from sglang.multimodal_gen.configs.pipeline_configs.wan import (
+        WAN22_LIGHTX2V_4STEP_NUM_INFERENCE_STEPS,
+        is_wan22_lightx2v_4step,
+    )
+
+    if not is_wan22_lightx2v_4step(server_args):
+        return
+    explicit = getattr(sampling_params, "_explicit_fields", None) or set()
+    for name, value in (
+        ("num_inference_steps", WAN22_LIGHTX2V_4STEP_NUM_INFERENCE_STEPS),
+        ("guidance_scale", 1.0),
+        ("guidance_scale_2", 1.0),
+    ):
+        if name not in explicit:
+            setattr(sampling_params, name, value)
+
+
 @dataclass
 class Wan2_2_T2V_A14B_SamplingParam(
     _WanT2VResolutionAlignment, Wan2_2_Base_SamplingParams
@@ -344,6 +364,10 @@ class Wan2_2_T2V_A14B_SamplingParam(
         ]
     )
 
+    def _adjust(self, server_args) -> None:
+        apply_wan22_lightx2v_4step_defaults(self, server_args)
+        super()._adjust(server_args)
+
 
 @dataclass
 class Wan2_2_I2V_A14B_SamplingParam(Wan2_2_Base_SamplingParams):
@@ -363,6 +387,10 @@ class Wan2_2_I2V_A14B_SamplingParam(Wan2_2_Base_SamplingParams):
             (480, 832),  # 9:16
         ]
     )
+
+    def _adjust(self, server_args) -> None:
+        apply_wan22_lightx2v_4step_defaults(self, server_args)
+        super()._adjust(server_args)
 
 
 # Wan2.2-S2V's default negative prompt (Chinese, as in the Wan2.2 reference).

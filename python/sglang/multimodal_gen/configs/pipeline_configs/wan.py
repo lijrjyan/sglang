@@ -352,6 +352,20 @@ class FastWan2_2_TI2V_5B_Config(Wan2_2_TI2V_5B_Config):
     )
 
 
+# LightX2V's 4-step distillation of both A14B experts (Wan2.2-Distill-Loras and
+# Wan2.2-Distill-Models), served with --model-variant. Values are those of its
+# wan_moe_*_distill configs: sample_shift 5.0, no CFG, and four steps of which
+# the first two land above either boundary_ratio (boundary_step_index 2).
+WAN22_LIGHTX2V_4STEP_VARIANT = "lightx2v-4step"
+WAN22_LIGHTX2V_4STEP_FLOW_SHIFT = 5.0
+WAN22_LIGHTX2V_4STEP_NUM_INFERENCE_STEPS = 4
+
+
+def is_wan22_lightx2v_4step(server_args: Any) -> bool:
+    variant = getattr(server_args, "model_variant", None)
+    return str(variant or "").strip().lower() == WAN22_LIGHTX2V_4STEP_VARIANT
+
+
 @dataclass
 class Wan2_2_T2V_A14B_Config(WanT2V480PConfig):
     flow_shift: float | None = 12.0
@@ -362,6 +376,10 @@ class Wan2_2_T2V_A14B_Config(WanT2V480PConfig):
         super().__post_init__()
         self.dit_config.boundary_ratio = self.boundary_ratio
         self.dit_config.torch_compile_mode = "default"
+
+    def validate_server_args(self, server_args: Any) -> None:
+        if is_wan22_lightx2v_4step(server_args):
+            self.flow_shift = WAN22_LIGHTX2V_4STEP_FLOW_SHIFT
 
     def get_model_deployment_config(self) -> ModelDeploymentConfig:
         # both 14B experts plus T5 take ~66 GB per GPU; 120 keeps 80 GB cards streaming
@@ -382,6 +400,10 @@ class Wan2_2_I2V_A14B_Config(WanI2V720PConfig):
     def __post_init__(self) -> None:
         super().__post_init__()
         self.dit_config.boundary_ratio = self.boundary_ratio
+
+    def validate_server_args(self, server_args: Any) -> None:
+        if is_wan22_lightx2v_4step(server_args):
+            self.flow_shift = WAN22_LIGHTX2V_4STEP_FLOW_SHIFT
 
     def get_model_deployment_config(self) -> ModelDeploymentConfig:
         # both 14B experts plus T5 take ~66 GB per GPU; 120 keeps 80 GB cards streaming

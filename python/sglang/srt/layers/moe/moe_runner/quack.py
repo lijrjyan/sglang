@@ -23,9 +23,10 @@ if TYPE_CHECKING:
         StandardDispatchOutput,
     )
 
-# Measured on H100 against tuned Triton for four Qwen3 and Qwen3.5 MoE shapes: from
-# 512 routed rows per expert on average QuACK is 1.05x or faster on all of them,
-# at 192 to 384 it ranges from 0.98x to 1.11x, and below that it is slower.
+# Measured on H100 against Triton with separately tuned up and down configs for four
+# Qwen3 and Qwen3.5 MoE shapes: at 512 routed rows per expert on average QuACK is
+# 1.03x to 1.13x on all of them, at 192 to 384 it ranges from 0.97x to 1.13x
+# depending on the shape, and at 128 it is slower.
 MIN_ROWS_PER_EXPERT = 512
 
 

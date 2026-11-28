@@ -175,6 +175,8 @@ bf16, and the run peaks at 53.5 GB against 71.1 GB. Denoising time is
 unchanged: the distilled 8-step path at this size is bound by memory traffic
 rather than matmul throughput, so fp8 buys headroom rather than speed.
 
+On an 80 GB GPU the smaller DiT also changes the automatic placement: the text encoder and the VAEs stay on the GPU with it instead of streaming from host memory for every new prompt, as they already do on a GPU with 130 GiB free.
+
 Expect a different sample for a given seed. Quantization nudges the denoising
 trajectory and diffusion amplifies that, so the result differs from bf16
 without being worse.

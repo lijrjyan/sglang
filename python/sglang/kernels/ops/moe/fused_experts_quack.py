@@ -1,0 +1,132 @@
+"""BF16 routed experts on SM90 as two QuACK varlen grouped GEMMs.
+
+One stable sort over the flattened top-k ids groups the routed rows of every
+expert, so a call takes any number of experts. GEMM1 gathers its rows from
+``hidden_states`` and applies the gated activation in the epilogue, storing only
+the activation; GEMM2 runs on the sorted rows; ``shuffle_weighted_sum`` then adds
+each token's top-k rows in slot order in FP32. Every step is deterministic.
+"""
+
+from __future__ import annotations
+
+import functools
+
+import torch
+
+from sglang.kernels.ops.moe.shuffle_weighted_sum import shuffle_weighted_sum
+from sglang.srt.utils.custom_op import register_custom_op
+
+
+@functools.cache
+def _gemm_configs():
+    from quack.gemm_config import GemmConfig
+
+    # QuACK's autotuner picks these on H100 for 768 experts at 64 to 57611 tokens;
+    # pinning them keeps its 8-30 s sweep off the first call of every new shape.
+    gemm1 = GemmConfig(
+        tile_m=128,
+        tile_n=256,
+        pingpong=False,
+        cluster_m=2,
+        cluster_n=1,
+        is_dynamic_persistent=False,
+        device_capacity=9,
+    )
+    gemm2 = GemmConfig(
+        tile_m=192,
+        tile_n=128,
+        pingpong=True,
+        cluster_m=1,
+        cluster_n=2,
+        is_dynamic_persistent=False,
+        device_capacity=9,
+    )
+    return gemm1, gemm2
+
+
+@functools.cache
+def _gated_epilogue(alpha: float, limit: float):
+    from quack.activation import swiglu_oai
+    from quack.epilogue import gemm_epilogue, unpack
+
+    @gemm_epilogue(outputs=("postact",), mode="acc_pair")
+    def swiglu_oai_epilogue(acc):
+        gate, up = unpack(acc)
+        return {"postact": swiglu_oai(gate, up, alpha=alpha, limit=limit)}
+
+    return swiglu_oai_epilogue
+
+
+def _fused_experts_quack_fake(
+    hidden_states: torch.Tensor,
+    w13: torch.Tensor,
+    w2: torch.Tensor,
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    gemm1_alpha: float,
+    gemm1_clamp_limit: float,
+) -> torch.Tensor:
+    return torch.empty_like(hidden_states)
+
+
+@register_custom_op(mutates_args=[], fake_impl=_fused_experts_quack_fake)
+def fused_experts_quack(
+    hidden_states: torch.Tensor,
+    w13: torch.Tensor,
+    w2: torch.Tensor,
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    gemm1_alpha: float,
+    gemm1_clamp_limit: float,
+) -> torch.Tensor:
+    """``sum_j topk_weights[:, j] * expert_j(hidden_states)`` with a gpt-oss SwiGLU.
+
+    ``hidden_states`` is ``[tokens, hidden]``, ``w13`` is ``[experts, 2 * inter,
+    hidden]`` with gate and up rows interleaved, ``w2`` is ``[experts, hidden,
+    inter]``, all BF16. ``topk_ids`` is int32 or int64 in ``[0, experts)`` and
+    ``topk_weights`` FP32, both ``[tokens, top_k]``. The activation is
+    ``g * sigmoid(gemm1_alpha * g) * (u + 1)`` after clamping ``g`` from above
+    and ``u`` on both sides at ``gemm1_clamp_limit``. Warm a shape outside CUDA
+    graph capture first: its first call compiles the GEMMs.
+    """
+    from quack.epilogue.library import identity_epi
+
+    num_experts, hidden = w13.shape[0], w13.shape[2]
+    top_k = topk_ids.shape[1]
+    num_routed = topk_ids.numel()
+
+    sorted_ids, order = torch.sort(topk_ids.view(-1), stable=True)
+    cu_seqlens = torch.searchsorted(
+        sorted_ids,
+        torch.arange(num_experts + 1, dtype=sorted_ids.dtype, device=order.device),
+        out_int32=True,
+    )
+    token_of_row = torch.div(order, top_k, rounding_mode="floor").to(torch.int32)
+    row_of_slot = torch.empty(num_routed, dtype=torch.int32, device=order.device)
+    row_of_slot.scatter_(
+        0, order, torch.arange(num_routed, dtype=torch.int32, device=order.device)
+    )
+
+    gemm1_config, gemm2_config = _gemm_configs()
+    activated = _gated_epilogue(gemm1_alpha, gemm1_clamp_limit)(
+        hidden_states,
+        w13.mT,
+        out={"postact": hidden_states.new_empty(num_routed, w2.shape[2])},
+        store_d=False,
+        config=gemm1_config,
+        tuned=False,
+        cu_seqlens_m=cu_seqlens,
+        A_idx=token_of_row,
+    )["postact"]
+    expert_out = identity_epi(
+        activated,
+        w2.mT,
+        out={"D": hidden_states.new_empty(num_routed, hidden)},
+        config=gemm2_config,
+        tuned=False,
+        cu_seqlens_m=cu_seqlens,
+    )["D"]
+
+    out = torch.empty_like(hidden_states)
+    shuffle_weighted_sum(expert_out, out, row_of_slot, topk_weights)
+    return out

@@ -96,6 +96,18 @@ register_kernel(
 
 register_kernel(
     KernelSpec(
+        op="moe.fused_experts_quack",
+        backend=KernelBackend.CUTE_DSL,
+        target="sglang.kernels.ops.moe.fused_experts_quack:fused_experts_quack",
+        capabilities=frozenset(
+            {CapabilityRequirement.cuda(min_sm=(9, 0), max_sm=(9, 0))}
+        ),
+    )
+)
+
+
+register_kernel(
+    KernelSpec(
         op="moe.gguf_moe_a8_vec",
         backend=KernelBackend.JIT,
         target="sglang.kernels.ops.moe.gguf_moe_vec:gguf_moe_a8_vec",

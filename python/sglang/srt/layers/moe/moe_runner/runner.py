@@ -144,6 +144,9 @@ class MoeRunner:
             import sglang.srt.layers.moe.flashinfer_megamoe  # noqa: F401
         elif runner_backend.is_cutlass():
             self.runner_core = None  # CUTLASS uses the direct cutlass_moe_fp4 path
+        elif runner_backend.is_quack():
+            self.runner_core = None  # QuACK only supports the fused path
+            from sglang.srt.layers.moe.moe_runner import quack  # noqa: F401
         elif runner_backend.is_hpc_ops():
             import torch
 

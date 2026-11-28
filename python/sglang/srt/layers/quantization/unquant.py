@@ -28,6 +28,10 @@ from sglang.srt.layers.moe import (
     get_moe_a2a_backend,
     get_moe_runner_backend,
 )
+from sglang.srt.layers.moe.moe_runner.quack import (
+    MIN_ROWS_PER_EXPERT,
+    QuackMoeQuantInfo,
+)
 from sglang.srt.layers.moe.moe_runner.triton import TritonMoeQuantInfo
 from sglang.srt.layers.moe.utils import (
     route_dropped_experts_to_local,
@@ -1357,6 +1361,7 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
         self._cache_permute_indices = dict({})
         self.runner: Optional[MoeRunner] = None
         self._aiter_runner: Optional[MoeRunner] = None
+        self._quack_runner: Optional[MoeRunner] = None
         # Set by process_weights_after_loading when w13 rows are permuted to
         # interleave gate/up for the fused swiglu up-GEMM epilogue.
         self.w13_swiglu_interleaved = False
@@ -1805,6 +1810,26 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
             backend = MoeRunnerBackend.TRITON
         self.runner = MoeRunner(backend, moe_runner_config)
 
+        # Prefill calls with enough rows per expert run on QuACK grouped GEMMs;
+        # every other call, including decode and its CUDA graphs, stays on Triton.
+        if (
+            backend.is_triton()
+            and get_moe_runner_backend().is_auto()
+            and get_moe_a2a_backend().is_none()
+            and get_platform().is_sm90
+            and layer.w13_weight.dtype == torch.bfloat16
+            and not self.with_bias
+            and moe_runner_config.num_experts == moe_runner_config.num_local_experts
+            and moe_runner_config.activation == "silu"
+            and moe_runner_config.is_gated
+            and (moe_runner_config.gemm1_alpha is None)
+            == (moe_runner_config.gemm1_clamp_limit is None)
+            and moe_runner_config.swiglu_limit is None
+            and not moe_runner_config.apply_router_weight_on_input
+            and not moe_runner_config.no_combine
+        ):
+            self._quack_runner = MoeRunner(MoeRunnerBackend.QUACK, moe_runner_config)
+
         # aiter CK fused-MoE only supports some shapes / activations; else use triton.
         self._aiter_runner: Optional[MoeRunner] = None
         if (
@@ -1933,6 +1958,20 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
                     swiglu_limit=aiter_swiglu_oai_limit(self.moe_runner_config) or 0.0,
                 )
                 return self._aiter_runner.run(dispatch_output, quant_info)
+
+            if (
+                self._quack_runner is not None
+                and x.shape[0] * dispatch_output.topk_output.topk_ids.shape[1]
+                >= MIN_ROWS_PER_EXPERT * layer.num_local_experts
+            ):
+                config = self.moe_runner_config
+                quant_info = QuackMoeQuantInfo(
+                    w13_weight=layer.w13_weight,
+                    w2_weight=layer.w2_weight,
+                    gate_up_interleaved=self.w13_swiglu_interleaved
+                    or (config.gemm1_alpha is not None and config.gate_up_interleaved),
+                )
+                return self._quack_runner.run(dispatch_output, quant_info)
 
             quant_info = TritonMoeQuantInfo(
                 w13_weight=layer.w13_weight,

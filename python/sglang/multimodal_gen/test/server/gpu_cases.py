@@ -75,6 +75,15 @@ from sglang.multimodal_gen.test.test_utils import (
 _CACHE_DIT_CONFIG_DIR = Path(__file__).parent / "configs"
 
 
+LTX_2_5_ONE_STAGE_T2V_sampling_params = DiffusionSamplingParams(
+    prompt=T2V_PROMPT,
+    output_size="960x544",
+    num_frames=49,
+    expect_audio_output=True,
+    extras={"seed": 42},
+)
+
+
 # All test cases with clean default values
 # To test different models, simply add more DiffusionCase entries
 ONE_GPU_CASES: list[DiffusionTestCase] = [
@@ -532,6 +541,26 @@ ONE_GPU_CASES: list[DiffusionTestCase] = [
                 "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
             },
         ),
+        run_component_accuracy_check=False,
+    ),
+    # LTX-2.5's default one-stage pipeline, bf16 and online fp8
+    DiffusionTestCase(
+        "ltx_2_5_one_stage_t2v",
+        DiffusionServerArgs(
+            model_path="Lightricks/LTX-2.5-Diffusers",
+            modality="video",
+        ),
+        LTX_2_5_ONE_STAGE_T2V_sampling_params,
+        run_component_accuracy_check=False,
+    ),
+    DiffusionTestCase(
+        "ltx_2_5_one_stage_t2v_fp8",
+        DiffusionServerArgs(
+            model_path="Lightricks/LTX-2.5-Diffusers",
+            modality="video",
+            extras=["--quantization fp8"],
+        ),
+        LTX_2_5_ONE_STAGE_T2V_sampling_params,
         run_component_accuracy_check=False,
     ),
     DiffusionTestCase(

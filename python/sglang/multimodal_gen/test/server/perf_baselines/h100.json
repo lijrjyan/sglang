@@ -3623,6 +3623,80 @@
             "runtime_peak_allocated_mb": 57444.0,
             "estimated_full_test_time_s": 150
         },
+        "ltx_2_5_one_stage_t2v": {
+            "stages_ms": {
+                "InputValidationStage": 0.04,
+                "TextEncodingStage": 408.04,
+                "LTX2TextConnectorStage": 13.65,
+                "LTX2DurationStage": 0.0,
+                "LTX2SigmaPreparationStage": 0.01,
+                "TimestepPreparationStage": 1.94,
+                "LTX2AVLatentPreparationStage": 0.17,
+                "LTX2ImageEncodingStage": 0.01,
+                "LTX2AVDenoisingStage": 1762.22,
+                "LTX2AVDecodingStage": 559.98,
+                "per_frame_generation": null
+            },
+            "denoise_step_ms": {
+                "0": 322.82,
+                "1": 172.04,
+                "2": 207.36,
+                "3": 208.31,
+                "4": 221.55,
+                "5": 211.69,
+                "6": 208.64,
+                "7": 208.25
+            },
+            "expected_e2e_ms": 2771.22,
+            "expected_load_ms": 65751.87,
+            "expected_avg_denoise_ms": 220.08,
+            "expected_median_denoise_ms": 208.47,
+            "load_peak_vram_mb": 43812.0,
+            "runtime_peak_vram_mb": 48586.0,
+            "warmup_peak_vram_mb": 47394.0,
+            "load_peak_allocated_mb": 43784.4,
+            "runtime_peak_allocated_mb": 45394.47,
+            "load_peak_host_anon_mb": 4418.18,
+            "runtime_peak_host_anon_mb": 4418.18,
+            "estimated_full_test_time_s": 210.0
+        },
+        "ltx_2_5_one_stage_t2v_fp8": {
+            "stages_ms": {
+                "InputValidationStage": 0.04,
+                "TextEncodingStage": 88.93,
+                "LTX2TextConnectorStage": 13.49,
+                "LTX2DurationStage": 0.0,
+                "LTX2SigmaPreparationStage": 0.01,
+                "TimestepPreparationStage": 2.42,
+                "LTX2AVLatentPreparationStage": 0.15,
+                "LTX2ImageEncodingStage": 0.01,
+                "LTX2AVDenoisingStage": 1615.43,
+                "LTX2AVDecodingStage": 499.3,
+                "per_frame_generation": null
+            },
+            "denoise_step_ms": {
+                "0": 301.81,
+                "1": 190.18,
+                "2": 189.28,
+                "3": 187.78,
+                "4": 186.3,
+                "5": 186.9,
+                "6": 185.76,
+                "7": 186.1
+            },
+            "expected_e2e_ms": 2231.98,
+            "expected_load_ms": 62966.73,
+            "expected_avg_denoise_ms": 201.76,
+            "expected_median_denoise_ms": 187.34,
+            "load_peak_vram_mb": 50322.0,
+            "runtime_peak_vram_mb": 52490.0,
+            "warmup_peak_vram_mb": 51296.0,
+            "load_peak_allocated_mb": 50185.73,
+            "runtime_peak_allocated_mb": 51037.84,
+            "load_peak_host_anon_mb": 2458.78,
+            "runtime_peak_host_anon_mb": 2458.78,
+            "estimated_full_test_time_s": 203.4
+        },
         "qwen_image_t2i_cache_dit_scm_config_diffusers_1gpu": {
             "expected_load_ms": 35585.13,
             "stages_ms": {

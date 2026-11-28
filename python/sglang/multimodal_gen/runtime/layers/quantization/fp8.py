@@ -15,6 +15,7 @@ from sglang.kernels.ops.gemm.fp8_gfx1250 import (
 from sglang.kernels.ops.quantization.fp8_kernel import (
     is_fp8_fnuz,
     per_token_group_quant_fp8,
+    sglang_per_token_quant_fp8,
 )
 from sglang.kernels.ops.quantization.per_token_quant_fp8_gfx1250 import (
     per_token_quant_fp8_gfx1250,
@@ -25,6 +26,7 @@ from sglang.multimodal_gen.runtime.distributed.parallel_state import (
 from sglang.multimodal_gen.runtime.layers.linear import (
     LinearBase,
     LinearMethodBase,
+    RowParallelLinear,
     UnquantizedLinearMethod,
 )
 from sglang.multimodal_gen.runtime.layers.quantization.configs.base_config import (
@@ -544,12 +546,44 @@ class Fp8LinearMethod(LinearMethodBase):
             # Activations not quantized for marlin.
             del layer.input_scale
 
+    def accepts_fp8_rowwise_input(self, layer: torch.nn.Module) -> bool:
+        # online weights, dynamic activations, channelwise GEMM: the path that
+        # runs sglang_per_token_quant_fp8 on a BF16 input
+        return (
+            not self.quant_config.is_checkpoint_fp8_serialized
+            and self.cutlass_fp8_supported
+            and not self.use_marlin
+            and not self.use_gfx1250_triton_fp8
+        )
+
     def apply(
         self,
         layer: torch.nn.Module,
-        x: torch.Tensor,
+        x: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
         bias: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+        if isinstance(x, tuple):
+            # Quantized by the producer: block scales for the block GEMM,
+            # one scale per row where accepts_fp8_rowwise_input holds.
+            x, x_scale = x
+            if self.block_quant:
+                return self.w8a8_block_fp8_linear(
+                    input=x,
+                    weight=layer.weight,
+                    block_size=self.quant_config.weight_block_size,
+                    weight_scale=layer.weight_scale_inv,
+                    input_scale=x_scale,
+                    bias=bias,
+                )
+            return apply_fp8_linear(
+                input=x,
+                weight=layer.weight,
+                weight_scale=layer.weight_scale,
+                input_scale=x_scale,
+                bias=bias,
+                cutlass_fp8_supported=self.cutlass_fp8_supported,
+            )
+
         # The activation quantization kernels assert on row-major input, and
         # diffusion backbones routinely pass a permuted view. Normalising at the
         # producer instead would also move the unquantized path's output, by
@@ -601,16 +635,6 @@ class Fp8LinearMethod(LinearMethodBase):
                     True,  # is_vnni
                 )
 
-            if isinstance(x, tuple):
-                return self.w8a8_block_fp8_linear(
-                    input=x[0],
-                    weight=layer.weight,
-                    block_size=self.quant_config.weight_block_size,
-                    weight_scale=layer.weight_scale_inv,
-                    input_scale=x[1],
-                    bias=bias,
-                )
-
             return self.w8a8_block_fp8_linear(
                 input=x,
                 weight=layer.weight,
@@ -629,6 +653,35 @@ class Fp8LinearMethod(LinearMethodBase):
             cutlass_fp8_supported=self.cutlass_fp8_supported,
             use_per_token_if_dynamic=False,
         )
+
+
+def accepts_fp8_rowwise_input(linear: torch.nn.Module) -> bool:
+    """Whether ``linear`` reads a prequantized ``(e4m3 input, fp32 [rows, 1]
+    scales)`` tuple in place of the BF16 activation it would quantize per token."""
+    return (
+        isinstance(linear, LinearBase)
+        and isinstance(linear.quant_method, LinearMethodBase)
+        and linear.quant_method.accepts_fp8_rowwise_input(linear)
+        # a row-parallel layer that splits its input per rank cannot split the pair
+        and (not isinstance(linear, RowParallelLinear) or linear.input_is_parallel)
+    )
+
+
+def fp8_rowwise_input(
+    x: torch.Tensor, linears: tuple[torch.nn.Module, ...]
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    """``x`` quantized once for all of ``linears`` when each of them would run
+    that same per-token quantization on it, else ``x`` itself."""
+    if not (
+        x.is_cuda
+        and x.dtype == torch.bfloat16
+        and all(accepts_fp8_rowwise_input(linear) for linear in linears)
+    ):
+        return x
+    if not x.is_contiguous():
+        x = x.contiguous()
+    q, scales = sglang_per_token_quant_fp8(x.view(-1, x.shape[-1]))
+    return q.view(x.shape), scales
 
 
 class BlockActivationFp8LinearMethod(Fp8LinearMethod):

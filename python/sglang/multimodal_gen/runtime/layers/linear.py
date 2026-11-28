@@ -207,6 +207,11 @@ class LinearMethodBase(QuantizeMethodBase):
         block scales)`` tuple for this layer."""
         return False
 
+    def accepts_fp8_rowwise_input(self, layer: torch.nn.Module) -> bool:
+        """Whether ``apply`` takes a prequantized ``(e4m3 input, fp32 [rows, 1]
+        scales)`` tuple for this layer, as ``sglang_per_token_quant_fp8`` returns."""
+        return False
+
     @abstractmethod
     def create_weights(
         self,
